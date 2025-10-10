@@ -1,402 +1,426 @@
-# main.py - Main simulation runner for Milestone 1
-"""
-Cyber Physical Robots Simulation - Milestone 1
-Environment Design and Basic Functionality
-"""
-
-import pygame
-import sys
-import time
-import json
 from environment import Environment
 from robot import Robot
-from visualization import Visualizer
-from communication_logger import CommunicationLogger
+from visualization import Visualization
+import random
 
-class CPRSimulationMilestone1:
+class Simulation:
     def __init__(self):
-        # Initialize pygame
-        pygame.init()
+        """Initialize the simulation."""
+        # Create environment
+        self.environment = Environment(grid_size=20, num_gold=30, num_robots_per_group=10)
         
-        # Simulation parameters
-        self.GRID_SIZE = 20
-        self.ROBOTS_PER_GROUP = 10
-        self.INITIAL_GOLD_BARS = 30
+        # Create robots
+        self.robots = []
+        self._initialize_robots()
         
-        # Initialize core components
-        self.environment = Environment(self.GRID_SIZE)
-        self.visualizer = Visualizer(self.GRID_SIZE)
-        self.comm_logger = CommunicationLogger()
+        # Create visualization
+        self.visualization = Visualization(self.environment, self.robots)
         
         # Simulation state
-        self.running = False
-        self.current_epoch = 0
-        self.auto_mode = False
-        self.simulation_history = []  # Store each epoch state
-        self.history_index = -1  # Current position in history for manual navigation
-        
-        # Initialize environment
-        self.setup_environment()
-        
-        print("=== CPR Simulation Milestone 1 ===")
-        print("Focus: Environment Design & Epoch Management")
-        print(f"Grid: {self.GRID_SIZE}x{self.GRID_SIZE}")
-        print(f"Robots: {self.ROBOTS_PER_GROUP} per group")
-        print(f"Gold bars: {self.INITIAL_GOLD_BARS}")
-        print("=" * 40)
-    
-    def setup_environment(self):
-        """Initialize the simulation environment"""
-        # Set up deposit points
-        self.environment.place_deposit(2, 2, 1)    # Group 1 deposit (top-left area)
-        self.environment.place_deposit(17, 17, 2)  # Group 2 deposit (bottom-right area)
-        
-        # Spawn robots for both groups
-        self.spawn_robots()
-        
-        # Place gold bars randomly
-        self.environment.place_gold_randomly(self.INITIAL_GOLD_BARS)
-        
-        # Save initial state
-        self.save_current_state()
-        
-        print("Environment initialized:")
-        print(f"- Group 1 deposit at (2,2)")
-        print(f"- Group 2 deposit at (17,17)")
-        print(f"- {len(self.environment.robots)} robots spawned")
-        print(f"- {self.environment.count_total_gold()} gold bars placed")
-    
-    def spawn_robots(self):
-        """Spawn robots for both groups in their designated areas"""
-        robot_id = 0
-        
-        # Group 1 robots - spawn in upper half (y: 0-9)
-        for i in range(self.ROBOTS_PER_GROUP):
-            while True:
-                x = self.environment.random_generator.randint(0, self.GRID_SIZE - 1)
-                y = self.environment.random_generator.randint(0, 9)  # Upper half
-                if not self.environment.is_position_occupied_by_robot(x, y):
-                    robot = Robot(robot_id, 1, x, y)
-                    self.environment.add_robot(robot)
-                    robot_id += 1
-                    break
-        
-        # Group 2 robots - spawn in lower half (y: 10-19)
-        for i in range(self.ROBOTS_PER_GROUP):
-            while True:
-                x = self.environment.random_generator.randint(0, self.GRID_SIZE - 1)
-                y = self.environment.random_generator.randint(10, self.GRID_SIZE - 1)  # Lower half
-                if not self.environment.is_position_occupied_by_robot(x, y):
-                    robot = Robot(robot_id, 2, x, y)
-                    self.environment.add_robot(robot)
-                    robot_id += 1
-                    break
-        
-        # Log robot spawning
-        self.comm_logger.log_event("SPAWN", "All robots spawned", self.current_epoch)
-        for robot in self.environment.robots:
-            self.comm_logger.log_robot_communication(
-                robot.group, f"Robot {robot.id} spawned at ({robot.x}, {robot.y})", 
-                self.current_epoch
-            )
-    
-    def simulate_epoch(self):
-        """Simulate one epoch (step) of the environment"""
-        self.current_epoch += 1
-        
-        # For Milestone 1, robots perform basic random actions
-        self.simulate_basic_robot_actions()
-        
-        # Update environment
-        self.environment.update_epoch()
-        
-        # Log communication for this epoch
-        self.log_epoch_communication()
-        
-        # Save current state to history
-        self.save_current_state()
-        
-        # Update history index to current position
-        self.history_index = len(self.simulation_history) - 1
-        
-        print(f"Epoch {self.current_epoch} completed")
-    
-    def simulate_basic_robot_actions(self):
-        """Basic robot simulation for Milestone 1 - DISTRIBUTED APPROACH"""
-        import random
-        
-        for robot in self.environment.robots:
-            # STEP 1: Robot gets its local sensor data (8-position vision)
-            visible_positions = self.environment.get_robot_vision(robot.x, robot.y, robot.direction)
-            
-            # STEP 2: Robot processes what it can see (NO GLOBAL KNOWLEDGE)
-            robot.update_sensor_data(visible_positions, self.environment)
-            
-            # STEP 3: Robot makes decision based ONLY on:
-            # - Its own state
-            # - What it can currently see
-            # - Its history
-            # - Messages from teammates
-            action = robot.decide_action()
-            
-            # STEP 4: Execute action
-            if action == 'move':
-                new_x, new_y = robot.get_next_position()
-                if self.environment.is_valid_position(new_x, new_y):
-                    old_pos = (robot.x, robot.y)
-                    robot.x = new_x
-                    robot.y = new_y
-                    
-                    # Robot broadcasts its movement to teammates
-                    self.broadcast_to_group(robot.group, {
-                        'type': 'POSITION_UPDATE',
-                        'robot_id': robot.id,
-                        'old_position': old_pos,
-                        'new_position': (robot.x, robot.y),
-                        'epoch': self.current_epoch
-                    })
-            
-            elif action == 'turn_left':
-                old_direction = robot.direction
-                robot.turn_left()
-                
-                # Robot broadcasts its orientation change
-                self.broadcast_to_group(robot.group, {
-                    'type': 'ORIENTATION_UPDATE',
-                    'robot_id': robot.id,
-                    'old_direction': old_direction,
-                    'new_direction': robot.direction,
-                    'epoch': self.current_epoch
-                })
-            
-            elif action == 'turn_right':
-                old_direction = robot.direction
-                robot.turn_right()
-                
-                # Robot broadcasts its orientation change
-                self.broadcast_to_group(robot.group, {
-                    'type': 'ORIENTATION_UPDATE',
-                    'robot_id': robot.id,
-                    'old_direction': old_direction,
-                    'new_direction': robot.direction,
-                    'epoch': self.current_epoch
-                })
-            
-            # Update robot's internal state
-            robot.last_action = action
-            robot.add_to_history(action, self.current_epoch)
-
-    def broadcast_to_group(self, group, message):
-        """Send message to all robots in a group (simulating wireless communication)"""
-        for robot in self.environment.robots:
-            if robot.group == group and robot.id != message.get('robot_id'):
-                robot.receive_message(message)
-        
-        # Log the communication
-        self.comm_logger.log_robot_communication(
-            group, 
-            f"Robot {message.get('robot_id')} broadcast: {message['type']}", 
-            self.current_epoch
-        )
-    
-    def log_epoch_communication(self):
-        """Log communication activities for current epoch"""
-        # Simulate some group communications
-        if self.current_epoch % 5 == 0:  # Every 5 epochs
-            self.comm_logger.log_robot_communication(
-                1, f"Group 1 status report: {len([r for r in self.environment.robots if r.group == 1])} active robots", 
-                self.current_epoch
-            )
-            self.comm_logger.log_robot_communication(
-                2, f"Group 2 status report: {len([r for r in self.environment.robots if r.group == 2])} active robots", 
-                self.current_epoch
-            )
-        
-        # Log environment state
-        gold_count = self.environment.count_total_gold()
-        self.comm_logger.log_event(
-            "ENVIRONMENT", 
-            f"Gold remaining: {gold_count}, Active robots: {len(self.environment.robots)}", 
-            self.current_epoch
-        )
-    
-    def save_current_state(self):
-        """Save current simulation state to history"""
-        state = {
-            'epoch': self.current_epoch,
-            'robots': [robot.to_dict() for robot in self.environment.robots],
-            'gold_positions': self.environment.get_gold_positions(),
-            'deposits': self.environment.get_deposit_positions(),
-            'scores': self.environment.get_scores(),
-            'timestamp': time.time()
-        }
-        self.simulation_history.append(state)
-    
-    def load_state_from_history(self, index):
-        """Load a specific state from history"""
-        if 0 <= index < len(self.simulation_history):
-            state = self.simulation_history[index]
-            self.current_epoch = state['epoch']
-            
-            # Reconstruct robots
-            self.environment.robots = []
-            for robot_data in state['robots']:
-                robot = Robot.from_dict(robot_data)
-                self.environment.robots.append(robot)
-            
-            # Reconstruct gold positions
-            self.environment.restore_gold_positions(state['gold_positions'])
-            
-            # Restore scores
-            self.environment.scores = state['scores'].copy()
-            
-            self.history_index = index
-            print(f"Loaded state from epoch {self.current_epoch}")
-            return True
-        return False
-    
-    def navigate_history_forward(self):
-        """Navigate forward in history"""
-        if self.history_index < len(self.simulation_history) - 1:
-            self.history_index += 1
-            self.load_state_from_history(self.history_index)
-            return True
-        return False
-    
-    def navigate_history_backward(self):
-        """Navigate backward in history"""
-        if self.history_index > 0:
-            self.history_index -= 1
-            self.load_state_from_history(self.history_index)
-            return True
-        return False
-    
-    def generate_world_report(self):
-        """Generate comprehensive world report"""
-        report = {
-            'simulation_info': {
-                'current_epoch': self.current_epoch,
-                'total_epochs_simulated': len(self.simulation_history),
-                'grid_size': self.GRID_SIZE,
-                'robots_per_group': self.ROBOTS_PER_GROUP
-            },
-            'current_state': {
-                'scores': self.environment.get_scores(),
-                'gold_remaining': self.environment.count_total_gold(),
-                'active_robots': len(self.environment.robots),
-                'group1_robots': len([r for r in self.environment.robots if r.group == 1]),
-                'group2_robots': len([r for r in self.environment.robots if r.group == 2])
-            },
-            'communication_log': self.comm_logger.get_communication_report(),
-            'robot_positions': {
-                'group1': [(r.x, r.y, r.direction, r.get_direction_name()) 
-                          for r in self.environment.robots if r.group == 1],
-                'group2': [(r.x, r.y, r.direction, r.get_direction_name()) 
-                          for r in self.environment.robots if r.group == 2]
-            }
-        }
-        
-        # Save report to file
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        filename = f"world_report_epoch_{self.current_epoch}_{timestamp}.json"
-        with open(filename, 'w') as f:
-            json.dump(report, f, indent=2)
-        
-        print(f"World report saved to: {filename}")
-        return report
-    
-    def reset_simulation(self):
-        """Reset simulation to initial state"""
-        self.current_epoch = 0
-        self.simulation_history = []
-        self.history_index = -1
-        self.auto_mode = False
-        
-        # Reset environment
-        self.environment.reset()
-        
-        # Reinitialize
-        self.setup_environment()
-        
-        # Reset communication logger
-        self.comm_logger.reset()
-        
-        print("Simulation reset to initial state")
-    
-    def run(self):
-        """Main simulation loop"""
-        clock = pygame.time.Clock()
+        self.step_count = 0
         self.running = True
         
-        print("\n=== Controls ===")
-        print("SPACE: Toggle auto mode")
-        print("RIGHT ARROW: Forward one epoch (manual)")
-        print("LEFT ARROW: Backward one epoch (manual)")
-        print("S: Single epoch step")
-        print("R: Reset simulation")
-        print("W: Generate world report")
-        print("ESC/Q: Quit")
-        print("================\n")
+        # Track pickup attempts for this epoch
+        self.pickup_attempts = {}  # {group: {position: [robot_ids]}}
+        
+    def _initialize_robots(self):
+        """Initialize robots for both groups."""
+        grid_size = self.environment.grid_size
+        
+        # Group 0 robots (start in bottom-left area)
+        for i in range(self.environment.num_robots_per_group):
+            x = random.randint(0, 4)
+            y = random.randint(0, 4)
+            direction = random.choice([Robot.NORTH, Robot.EAST, Robot.SOUTH, Robot.WEST])
+            robot = Robot(robot_id=i, group=0, x=x, y=y, direction=direction)
+            self.robots.append(robot)
+        
+        # Group 1 robots (start in top-right area)
+        for i in range(self.environment.num_robots_per_group):
+            x = random.randint(15, 19)
+            y = random.randint(15, 19)
+            direction = random.choice([Robot.NORTH, Robot.EAST, Robot.SOUTH, Robot.WEST])
+            robot = Robot(robot_id=i + 10, group=1, x=x, y=y, direction=direction)
+            self.robots.append(robot)
+    
+    def robot_control(self, robot):
+        """
+        Control logic for a single robot following the designed algorithm.
+        
+        Algorithm:
+        1. Check group chat API for state updates
+        2. If carrying gold (leader), move toward deposit
+        3. If carrying gold (follower), follow leader's movements
+        4. If waiting at gold and helper arrived, attempt pickup
+        5. If asked to help, plan route to helper
+        6. Otherwise, search randomly
+        7. If gold found, request help from closest robot
+        8. Move towards gold
+        9. Report position to API
+        
+        Args:
+            robot: Robot object to control
+        """
+        # Step 1: Check group chat API for state updates
+        group_chat_data = self.environment.get_group_chat_data(robot.group)
+        
+        # Check if this robot's state has been updated by another robot
+        robot_id_str = str(robot.id)
+        if robot_id_str in group_chat_data:
+            api_state = group_chat_data[robot_id_str].get('robot_state') 
+            api_help_id = group_chat_data[robot_id_str].get('robot_id_to_help')
+            
+            # Update robot state if it was asked to help
+            if api_state == Robot.STATE_GOING_TO_HELP and api_help_id is not None:
+                if robot.state != Robot.STATE_GOING_TO_HELP or robot.robot_id_to_help != api_help_id:
+                    robot.state = Robot.STATE_GOING_TO_HELP
+                    robot.robot_id_to_help = api_help_id
+                    
+                    # Find the position of the robot to help
+                    helper_id_str = str(api_help_id)
+                    if helper_id_str in group_chat_data:
+                        helper_pos = group_chat_data[helper_id_str].get('position')
+                        if helper_pos:
+                            robot.target_position = tuple(helper_pos)
+        
+        # Step 2: Execute actions based on state
+        if robot.state == Robot.STATE_CARRYING_LEADER:
+            # Leader carrying gold - move toward deposit
+            deposit_pos = self.environment.get_deposit_point(robot.group)
+            
+            # Check if at deposit point
+            if robot.get_position() == deposit_pos:
+                # Deposit the gold!
+                self.environment.deposit_gold(robot.group)
+                print(f"🎉 Group {robot.group} scored! Robot {robot.id} and {robot.partner_id} deposited gold!")
+                
+                # Both robots drop gold and return to searching
+                robot.drop_gold()
+                
+                # Find partner and make them drop too
+                partner = self.get_robot_by_id(robot.partner_id)
+                if partner:
+                    partner.drop_gold()
+            else:
+                # Move toward deposit
+                robot.move_towards_target(deposit_pos, self.environment.grid_size)
+        
+        elif robot.state == Robot.STATE_CARRYING_FOLLOWER:
+            # Follower carrying gold - follow the leader
+            if robot.partner_id is not None:
+                leader = self.get_robot_by_id(robot.partner_id)
+                if leader and leader.carrying_gold:
+                    # Get leader's last move from API
+                    leader_id_str = str(robot.partner_id)
+                    if leader_id_str in group_chat_data:
+                        leader_last_move = group_chat_data[leader_id_str].get('last_move_direction')
+                        
+                        if leader_last_move is not None:
+                            # Follow leader by moving in same direction
+                            robot.turn_to_direction(leader_last_move)
+                            success = robot.move_forward(self.environment.grid_size)
+                            
+                            if not success:
+                                # Can't follow - drop gold
+                                print(f"⚠️ Robot {robot.id} lost sync, dropping gold!")
+                                robot.drop_gold()
+                                if leader:
+                                    leader.drop_gold()
+                                    # Drop gold back to environment
+                                    self.environment.add_gold(leader.x, leader.y, 1)
+                else:
+                    # Leader lost the gold, drop it
+                    robot.drop_gold()
+        
+        elif robot.state == Robot.STATE_WAITING_FOR_HELP:
+            # Waiting at gold for helper to arrive
+            if robot.found_gold_position and robot.robot_id_to_help is not None:
+                helper_id_str = str(robot.robot_id_to_help)
+                
+                # Check if helper has arrived at the gold position
+                if helper_id_str in group_chat_data:
+                    helper_pos = group_chat_data[helper_id_str].get('position')
+                    
+                    if helper_pos and tuple(helper_pos) == robot.found_gold_position:
+                        # Helper arrived! Both attempt pickup
+                        robot.state = Robot.STATE_ATTEMPTING_PICKUP
+                        print(f"✋ Robot {robot.id} and helper {robot.robot_id_to_help} attempting pickup at {robot.found_gold_position}")
+        
+        elif robot.state == Robot.STATE_ATTEMPTING_PICKUP:
+            # This state is processed in process_pickup_attempts()
+            pass
+        
+        elif robot.state == Robot.STATE_GOING_TO_HELP:
+            # Move towards the robot that needs help
+            if robot.robot_id_to_help is not None:
+                helper_id_str = str(robot.robot_id_to_help)
+                
+                if helper_id_str in group_chat_data:
+                    helper_data = group_chat_data[helper_id_str]
+                    helper_state = helper_data.get('robot_state')
+                    
+                    # Check if helper is waiting at gold
+                    if helper_state == Robot.STATE_WAITING_FOR_HELP:
+                        helper = self.get_robot_by_id(robot.robot_id_to_help)
+                        if helper and helper.found_gold_position:
+                            robot.target_position = helper.found_gold_position
+                    
+                    # Also update target if helper position changed
+                    helper_pos = helper_data.get('position')
+                    if helper_pos:
+                        # Only update if not at gold position yet
+                        if not (helper_state == Robot.STATE_WAITING_FOR_HELP):
+                            robot.target_position = tuple(helper_pos)
+            
+            if robot.target_position:
+                robot.move_towards_target(robot.target_position, self.environment.grid_size)
+                
+                # Check if reached the target
+                if robot.get_position() == robot.target_position:
+                    # Check if there's gold here
+                    if self.environment.get_gold_at(robot.x, robot.y) > 0:
+                        # Arrived at gold, attempt pickup
+                        robot.state = Robot.STATE_ATTEMPTING_PICKUP
+                    else:
+                        # No gold, go back to searching
+                        robot.state = Robot.STATE_SEARCHING
+                        robot.target_position = None
+                        robot.robot_id_to_help = None
+            else:
+                # No target, go back to searching
+                robot.state = Robot.STATE_SEARCHING
+        
+        elif robot.state == Robot.STATE_MOVING_TO_GOLD:
+            # Move towards gold
+            if robot.found_gold_position:
+                robot.move_towards_target(robot.found_gold_position, self.environment.grid_size)
+                
+                # Check if reached gold
+                if robot.get_position() == robot.found_gold_position:
+                    robot.state = Robot.STATE_WAITING_FOR_HELP
+        
+        else:  # STATE_SEARCHING or default
+            # Step 3: Search behavior - get vision and look for gold
+            vision = robot.visualize_vision(self.environment)
+            
+            # Step 4: If gold found, request help
+            if vision['gold_positions']:
+                closest_gold = robot.find_closest_gold(vision)
+                
+                if closest_gold:
+                    # Find closest robot from group chat
+                    closest_robot_id = robot.find_closest_robot(group_chat_data)
+                    
+                    if closest_robot_id is not None:
+                        # Request help
+                        self.environment.request_help(
+                            requester_id=robot.id,
+                            helper_id=closest_robot_id,
+                            group=robot.group
+                        )
+                        
+                        # Update own state
+                        robot.state = Robot.STATE_MOVING_TO_GOLD
+                        robot.found_gold_position = closest_gold
+                        robot.target_position = closest_gold
+                        
+                        print(f"💎 Robot {robot.id} (Group {robot.group}) found gold at {closest_gold}, requesting help from Robot {closest_robot_id}")
+            
+            # Random movement (stroll around)
+            action = random.choice(['move', 'turn'])
+            
+            if action == 'move':
+                # Try to move forward, if fail, turn randomly
+                if not robot.move_forward(self.environment.grid_size):
+                    # Hit boundary, turn to random direction
+                    direction = random.choice([Robot.NORTH, Robot.EAST, Robot.SOUTH, Robot.WEST])
+                    robot.turn_to_direction(direction)
+            else:
+                # Turn to random direction
+                direction = random.choice([Robot.NORTH, Robot.EAST, Robot.SOUTH, Robot.WEST])
+                robot.turn_to_direction(direction)
+        
+        # Record pickup attempt if in attempting state
+        if robot.state == Robot.STATE_ATTEMPTING_PICKUP:
+            pos = robot.get_position()
+            if robot.group not in self.pickup_attempts:
+                self.pickup_attempts[robot.group] = {}
+            if pos not in self.pickup_attempts[robot.group]:
+                self.pickup_attempts[robot.group][pos] = []
+            self.pickup_attempts[robot.group][pos].append(robot.id)
+        
+        # Step 5: Report position to group chat API
+        self.environment.update_robot_in_api(
+            robot_id=robot.id,
+            group=robot.group,
+            x=robot.x,
+            y=robot.y,
+            robot_state=robot.state,
+            robot_id_to_help=robot.robot_id_to_help,
+            last_move_direction=robot.last_move_direction
+        )
+    
+    def get_robot_by_id(self, robot_id):
+        """Get robot object by ID."""
+        for robot in self.robots:
+            if robot.id == robot_id:
+                return robot
+        return None
+    
+    def process_pickup_attempts(self):
+        """
+        Process all pickup attempts for this epoch.
+        Must be exactly 2 robots from same group at same position.
+        """
+        for group, positions in self.pickup_attempts.items():
+            for pos, robot_ids in positions.items():
+                x, y = pos
+                gold_count = self.environment.get_gold_at(x, y)
+                
+                if len(robot_ids) == 2 and gold_count > 0:
+                    # Successful pickup!
+                    robot1 = self.get_robot_by_id(robot_ids[0])
+                    robot2 = self.get_robot_by_id(robot_ids[1])
+                    
+                    if robot1 and robot2:
+                        # Remove gold from environment
+                        self.environment.remove_gold(x, y, 1)
+                        
+                        # Decide who is leader (the one who found it first)
+                        if robot1.found_gold_position == pos:
+                            leader = robot1
+                            follower = robot2
+                        else:
+                            leader = robot2
+                            follower = robot1
+                        
+                        # Set carrying states
+                        leader.set_carrying_leader(follower.id)
+                        follower.set_carrying_follower(leader.id)
+                        
+                        print(f"✅ Pickup successful! Robot {leader.id} (leader) and {follower.id} (follower) are carrying gold!")
+                
+                elif len(robot_ids) != 2:
+                    # Failed pickup - wrong number of robots
+                    print(f"❌ Pickup failed at {pos}: {len(robot_ids)} robots attempted (need exactly 2)")
+                    
+                    # Reset all attempting robots back to searching
+                    for rid in robot_ids:
+                        robot = self.get_robot_by_id(rid)
+                        if robot:
+                            robot.state = Robot.STATE_SEARCHING
+                            robot.found_gold_position = None
+                            robot.robot_id_to_help = None
+                
+                elif gold_count == 0:
+                    # No gold at position
+                    print(f"❌ Pickup failed at {pos}: no gold available")
+                    for rid in robot_ids:
+                        robot = self.get_robot_by_id(rid)
+                        if robot:
+                            robot.state = Robot.STATE_SEARCHING
+                            robot.found_gold_position = None
+                            robot.robot_id_to_help = None
+        
+        # Clear pickup attempts for next epoch
+        self.pickup_attempts = {}
+    
+    def step(self):
+        """Execute one simulation step (one epoch)."""
+        # All robots perform their actions in this epoch
+        for robot in self.robots:
+            self.robot_control(robot)
+        
+        # Process pickup attempts after all robots have acted
+        self.process_pickup_attempts()
+        
+        # Increment epoch after all robots have acted
+        self.environment.increment_epoch()
+        
+        # Increment step count
+        self.step_count += 1
+        
+        # Update visualization
+        self.visualization.update(self.step_count)
+    
+    def reset(self):
+        """Reset the simulation."""
+        self.environment.reset()
+        self.robots.clear()
+        self._initialize_robots()
+        self.step_count = 0
+        self.pickup_attempts = {}
+        self.visualization.robots = self.robots
+        self.visualization.update(self.step_count)
+    
+    def run(self):
+        """Main simulation loop."""
+        # Initial draw
+        self.visualization.draw()
+        
+        # Initialize all robots in API
+        for robot in self.robots:
+            self.environment.update_robot_in_api(
+                robot_id=robot.id,
+                group=robot.group,
+                x=robot.x,
+                y=robot.y,
+                robot_state=robot.state
+            )
+        
+        print(f"\nGroup chat API files created:")
+        print(f"  Group 0: {self.environment.group_chat_files[0]}")
+        print(f"  Group 1: {self.environment.group_chat_files[1]}")
+        print(f"Session ID: {self.environment.session_id}\n")
         
         while self.running:
             # Handle events
-            for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    self.running = False
-                
-                elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_ESCAPE or event.key == pygame.K_q:
-                        self.running = False
-                    
-                    elif event.key == pygame.K_SPACE:
-                        self.auto_mode = not self.auto_mode
-                        print(f"Auto mode: {'ON' if self.auto_mode else 'OFF'}")
-                    
-                    elif event.key == pygame.K_s and not self.auto_mode:
-                        self.simulate_epoch()
-                    
-                    elif event.key == pygame.K_RIGHT and not self.auto_mode:
-                        if not self.navigate_history_forward():
-                            # If at end of history, simulate new epoch
-                            self.simulate_epoch()
-                    
-                    elif event.key == pygame.K_LEFT and not self.auto_mode:
-                        self.navigate_history_backward()
-                    
-                    elif event.key == pygame.K_r:
-                        self.reset_simulation()
-                    
-                    elif event.key == pygame.K_w:
-                        self.generate_world_report()
+            event_result = self.visualization.handle_events()
             
-            # Auto mode simulation
-            if self.auto_mode:
-                self.simulate_epoch()
-            
-            # Render visualization
-            self.visualizer.render(
-                self.environment, 
-                self.current_epoch, 
-                self.auto_mode,
-                len(self.simulation_history),
-                self.history_index + 1
-            )
-            
-            # Control simulation speed
-            if self.auto_mode:
-                clock.tick(2)  # 2 epochs per second in auto mode
+            if event_result == False:
+                # Quit
+                self.running = False
+            elif event_result == "step":
+                # Manual step
+                self.step()
+            elif event_result == "reset":
+                # Reset simulation
+                self.reset()
             else:
-                clock.tick(30)  # 30 FPS for smooth interaction in manual mode
+                # Normal operation
+                if not self.visualization.is_paused():
+                    self.step()
+            
+            # Control frame rate
+            self.visualization.tick(10)  # 10 FPS when running
         
-        # Generate final report before exit
-        print("\nGenerating final world report...")
-        self.generate_world_report()
-        
-        pygame.quit()
-        sys.exit()
+        # Clean up
+        self.environment.cleanup_api_files()
+        self.visualization.quit()
 
+def main():
+    """Main entry point."""
+    print("=== Cyber Physical Robots Simulation ===")
+    print("Controls:")
+    print("  SPACE - Pause/Resume simulation")
+    print("  RIGHT ARROW - Step forward (when paused)")
+    print("  R - Reset simulation")
+    print("\nAlgorithm:")
+    print("  1. Robots check group chat API for state updates")
+    print("  2. If carrying (leader), move toward deposit")
+    print("  3. If carrying (follower), follow leader's movements")
+    print("  4. If asked to help, move towards requesting robot")
+    print("  5. When both at gold, attempt pickup (exactly 2 robots)")
+    print("  6. Otherwise, search randomly for gold")
+    print("  7. When gold found, request help from closest robot")
+    print("  8. Report position and state to group chat API")
+    print("\nStarting simulation...")
+    
+    simulation = Simulation()
+    simulation.run()
+    
+    print("\nSimulation ended.")
+    print("API files cleaned up.")
 
 if __name__ == "__main__":
-    simulation = CPRSimulationMilestone1()
-    simulation.run()
-
+    main()
