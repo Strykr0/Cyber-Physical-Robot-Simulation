@@ -51,6 +51,7 @@ class Visualization:
         # Simulation state
         self.paused = True
         self.step_count = 0
+        self.game_over = None  # None, or (winner, score0, score1)
         
         # Clock for controlling frame rate
         self.clock = pygame.time.Clock()
@@ -242,18 +243,49 @@ class Visualization:
             self.screen.blit(text, (panel_x + 10, y_offset))
             y_offset += 20
     
+    def set_game_over(self, winner, score0=0, score1=0):
+        """winner: 0, 1, 'draw', or None to clear."""
+        self.game_over = None if winner is None else (winner, score0, score1)
+
+    def draw_game_over(self):
+        """Banner across the grid once all gold has been deposited."""
+        if self.game_over is None:
+            return
+        winner, s0, s1 = self.game_over
+        if winner == 0:
+            text, color = f"GROUP 0 (RED) WINS  {s0} : {s1}", self.DARK_RED
+        elif winner == 1:
+            text, color = f"GROUP 1 (BLUE) WINS  {s1} : {s0}", self.DARK_BLUE
+        else:
+            text, color = f"DRAW  {s0} : {s1}", self.BLACK
+
+        banner_h = 80
+        banner = pygame.Rect(0, self.grid_height // 2 - banner_h // 2,
+                             self.grid_width, banner_h)
+        overlay = pygame.Surface((banner.width, banner.height))
+        overlay.fill(self.WHITE)
+        overlay.set_alpha(230)
+        self.screen.blit(overlay, banner.topleft)
+        pygame.draw.rect(self.screen, color, banner, 3)
+
+        title = self.font.render("ALL GOLD DEPOSITED", True, self.BLACK)
+        verdict = self.font.render(text, True, color)
+        self.screen.blit(title, title.get_rect(center=(banner.centerx, banner.centery - 16)))
+        self.screen.blit(verdict, verdict.get_rect(center=(banner.centerx, banner.centery + 16)))
+
     def draw(self):
         """Draw everything."""
         # Clear screen
         self.screen.fill(self.WHITE)
-        
+
         # Draw components
         self.draw_deposit_points()
         self.draw_gold()
         self.draw_grid()
         self.draw_robots()
         self.draw_info_panel()
-        
+        self.draw_game_over()
+
         # Update display
         pygame.display.flip()
     

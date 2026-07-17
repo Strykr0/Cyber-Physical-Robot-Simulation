@@ -4,8 +4,36 @@ import json
 import uuid
 import os
 
+class Message:
+    """Represents a radio message between robots."""
+    def __init__(self, sender_id, receiver_id, content, delay=1):
+        """
+        Create a message.
+        
+        Args:
+            sender_id: ID of sending robot
+            receiver_id: ID of receiving robot
+            content: Dictionary containing message data
+            delay: Number of epochs before delivery
+        """
+        self.sender_id = sender_id
+        self.receiver_id = receiver_id
+        self.content = content
+        self.delay = delay
+        self.sent_epoch = None
+    
+    def to_dict(self):
+        """Convert message to dictionary."""
+        return {
+            'sender_id': self.sender_id,
+            'receiver_id': self.receiver_id,
+            'content': self.content,
+            'delay': self.delay,
+            'sent_epoch': self.sent_epoch
+        }
+
 class Environment:
-    def __init__(self, grid_size=20, num_gold=30, num_robots_per_group=10):
+    def __init__(self, grid_size=20, num_gold=30, num_robots_per_group=10, message_delay=1, enable_logging=True):
         """
         Initialize the environment for the robot simulation.
         
@@ -13,10 +41,13 @@ class Environment:
             grid_size: Size of the square grid (default 20x20)
             num_gold: Number of gold bars to randomly distribute
             num_robots_per_group: Number of robots per group
+            message_delay: Default delay in epochs for message delivery
         """
         self.grid_size = grid_size
         self.num_gold = num_gold
         self.num_robots_per_group = num_robots_per_group
+        self.message_delay = message_delay
+        self.enable_logging = enable_logging
         
         # Grid to store gold bars (number of gold at each position)
         self.gold_grid = np.zeros((grid_size, grid_size), dtype=int)
@@ -36,18 +67,17 @@ class Environment:
         # Generate unique session ID
         self.session_id = str(uuid.uuid4())
         
-        # Group chat API files
-        self.api_dir = "group_chat_api"
-        self.group_chat_files = {
-            0: f"{self.api_dir}/group_0_{self.session_id}.json",
-            1: f"{self.api_dir}/group_1_{self.session_id}.json"
-        }
-        
-        # Initialize group chat API
-        self._initialize_group_chat_api()
-        
         # Current epoch
         self.current_epoch = 0
+        
+        # Message system
+        self.pending_messages = []  # Messages in transit
+        self.robot_inboxes = {}     # {robot_id: [messages]}
+        self.robot_outboxes = {}    # {robot_id: [messages]}
+        
+        # API directory for logging
+        self.api_dir = "group_chat_api"
+        self._initialize_api_dir()
         
     def _initialize_gold(self):
         """Randomly distribute gold bars across the grid."""
@@ -65,119 +95,130 @@ class Environment:
         for pos in gold_positions:
             self.gold_grid[pos[1], pos[0]] = 1  # Note: numpy uses (row, col) = (y, x)
     
-    def _initialize_group_chat_api(self):
-        """Initialize group chat API JSON files."""
-        # Create API directory if it doesn't exist
+    def _initialize_api_dir(self):
+        """Initialize API directory for logging."""
+        if not self.enable_logging:
+            self.log_file = None
+            return
         if not os.path.exists(self.api_dir):
             os.makedirs(self.api_dir)
         
-        # Initialize API for both groups
-        for group in [0, 1]:
-            api_data = {
-                "session_id": self.session_id,
-                "group": group,
-                "epochs": {}
-            }
-            self._write_group_chat(group, api_data)
-    
-    def _write_group_chat(self, group, data):
-        """Write data to group chat API file."""
-        with open(self.group_chat_files[group], 'w') as f:
-            json.dump(data, f, indent=2)
-    
-    def _read_group_chat(self, group):
-        """Read data from group chat API file."""
-        try:
-            with open(self.group_chat_files[group], 'r') as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {"session_id": self.session_id, "group": group, "epochs": {}}
-    
-    def update_robot_in_api(self, robot_id, group, x, y, robot_state=None, robot_id_to_help=None, last_move_direction=None):
-        """
-        Update robot information in the group chat API.
-        
-        Args:
-            robot_id: ID of the robot
-            group: Group number (0 or 1)
-            x, y: Robot position
-            robot_state: State of the robot (e.g., "searching", "going_to_help", "carrying")
-            robot_id_to_help: If helping someone, the ID of the robot to help
-            last_move_direction: Last direction the robot moved (for follower sync)
-        """
-        data = self._read_group_chat(group)
-        
-        # Get current epoch
-        epoch_key = str(self.current_epoch)
-        
-        # Initialize epoch if not exists
-        if epoch_key not in data["epochs"]:
-            data["epochs"][epoch_key] = {}
-        
-        # Create robot entry
-        robot_entry = {
-            "position": [x, y],
-            "robot_state": robot_state if robot_state else "searching",
-            "robot_id_to_help": robot_id_to_help,
-            "last_move_direction": last_move_direction
+        # Create log file for this session
+        self.log_file = f"{self.api_dir}/session_{self.session_id}.json"
+        log_data = {
+            "session_id": self.session_id,
+            "message_delay": self.message_delay,
+            "epochs": {}
         }
-        
-        # Update robot data
-        data["epochs"][epoch_key][str(robot_id)] = robot_entry
-        
-        # Write back to file
-        self._write_group_chat(group, data)
+        with open(self.log_file, 'w') as f:
+            json.dump(log_data, f, indent=2)
     
-    def get_group_chat_data(self, group, epoch=None):
+    def register_robot(self, robot_id):
+        """Register a robot in the message system."""
+        if robot_id not in self.robot_inboxes:
+            self.robot_inboxes[robot_id] = []
+        if robot_id not in self.robot_outboxes:
+            self.robot_outboxes[robot_id] = []
+    
+    def send_message(self, sender_id, receiver_id, content, delay=None):
         """
-        Get group chat data for a specific epoch.
+        Send a message from one robot to another.
         
         Args:
-            group: Group number (0 or 1)
-            epoch: Epoch number (default: current epoch)
+            sender_id: ID of sending robot
+            receiver_id: ID of receiving robot
+            content: Dictionary with message content
+            delay: Number of epochs before delivery (default: self.message_delay)
+        """
+        if delay is None:
+            delay = self.message_delay
+        
+        message = Message(sender_id, receiver_id, content, delay)
+        message.sent_epoch = self.current_epoch
+        
+        # Add to sender's outbox
+        if sender_id in self.robot_outboxes:
+            self.robot_outboxes[sender_id].append(message)
+        
+        # Add to pending messages
+        self.pending_messages.append(message)
+    
+    def deliver_messages(self):
+        """
+        Deliver all messages that have reached their delay time.
+        This is step 1 of each epoch.
+        """
+        messages_to_deliver = []
+        remaining_messages = []
+        
+        for message in self.pending_messages:
+            epochs_in_transit = self.current_epoch - message.sent_epoch
+            
+            if epochs_in_transit >= message.delay:
+                # Time to deliver
+                messages_to_deliver.append(message)
+            else:
+                # Still in transit
+                remaining_messages.append(message)
+        
+        # Deliver messages to inboxes
+        for message in messages_to_deliver:
+            if message.receiver_id in self.robot_inboxes:
+                self.robot_inboxes[message.receiver_id].append(message)
+        
+        # Update pending messages
+        self.pending_messages = remaining_messages
+        
+        return len(messages_to_deliver)
+    
+    def get_inbox(self, robot_id):
+        """
+        Get all messages in robot's inbox.
+        
+        Args:
+            robot_id: ID of robot
             
         Returns:
-            Dictionary of robot data for the epoch
+            List of Message objects
         """
-        data = self._read_group_chat(group)
-        
-        if epoch is None:
-            epoch = self.current_epoch
-        
-        epoch_key = str(epoch)
-        
-        if epoch_key in data["epochs"]:
-            return data["epochs"][epoch_key]
-        return {}
+        return self.robot_inboxes.get(robot_id, [])
     
-    def request_help(self, requester_id, helper_id, group):
+    def clear_inbox(self, robot_id):
+        """Clear robot's inbox after reading."""
+        if robot_id in self.robot_inboxes:
+            self.robot_inboxes[robot_id] = []
+    
+    def clear_outbox(self, robot_id):
+        """Clear robot's outbox after sending."""
+        if robot_id in self.robot_outboxes:
+            self.robot_outboxes[robot_id] = []
+    
+    def log_epoch(self, robot_states, actions):
         """
-        Robot requests help from another robot.
+        Log the current epoch state to file.
         
         Args:
-            requester_id: ID of robot requesting help
-            helper_id: ID of robot to help
-            group: Group number
+            robot_states: Dictionary of robot states
+            actions: Dictionary of robot actions
         """
-        data = self._read_group_chat(group)
-        epoch_key = str(self.current_epoch)
-        
-        if epoch_key not in data["epochs"]:
-            data["epochs"][epoch_key] = {}
-        
-        # Update helper robot's state
-        if str(helper_id) in data["epochs"][epoch_key]:
-            data["epochs"][epoch_key][str(helper_id)]["robot_state"] = "going_to_help"
-            data["epochs"][epoch_key][str(helper_id)]["robot_id_to_help"] = requester_id
-        else:
-            # Create entry for helper if doesn't exist
-            data["epochs"][epoch_key][str(helper_id)] = {
-                "position": None,  # Will be updated when robot reports
-                "robot_state": "going_to_help",
-                "robot_id_to_help": requester_id
+        if not self.enable_logging:
+            return
+        try:
+            with open(self.log_file, 'r') as f:
+                log_data = json.load(f)
+            
+            epoch_key = str(self.current_epoch)
+            log_data["epochs"][epoch_key] = {
+                "robot_states": robot_states,
+                "actions": actions,
+                "messages_delivered": len([m for m in self.pending_messages if self.current_epoch - m.sent_epoch >= m.delay]),
+                "scores": self.scores.copy()
             }
-        
-        self._write_group_chat(group, data)
+            
+            with open(self.log_file, 'w') as f:
+                json.dump(log_data, f, indent=2)
+        except Exception as e:
+            print(f"Warning: Could not log epoch: {e}")
     
     def increment_epoch(self):
         """Move to next epoch."""
@@ -227,19 +268,19 @@ class Environment:
         self._initialize_gold()
         self.current_epoch = 0
         
-        # Generate new session ID and reinitialize API
+        # Reset message system
+        self.pending_messages = []
+        self.robot_inboxes = {}
+        self.robot_outboxes = {}
+        
+        # Generate new session ID and reinitialize logging
         self.session_id = str(uuid.uuid4())
-        self.group_chat_files = {
-            0: f"{self.api_dir}/group_0_{self.session_id}.json",
-            1: f"{self.api_dir}/group_1_{self.session_id}.json"
-        }
-        self._initialize_group_chat_api()
+        self._initialize_api_dir()
     
     def cleanup_api_files(self):
         """Clean up API files."""
-        for group in [0, 1]:
-            try:
-                if os.path.exists(self.group_chat_files[group]):
-                    os.remove(self.group_chat_files[group])
-            except:
-                pass
+        try:
+            if os.path.exists(self.log_file):
+                pass  # Keep log file for analysis
+        except:
+            pass
